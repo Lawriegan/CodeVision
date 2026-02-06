@@ -7,4 +7,18 @@ env_vars:
   BYTEDTRACE: "false"
   VLLM_USE_V1: "1"
   VLLM_ALLREDUCE_USE_SYMM_MEM: "0"
+  # ============================================================================
+  # LLM/VLM Judge API Configuration (unified for llmjudge, visual_probe, tool_use_judge)
+  # ============================================================================
+  LLM_JUDGE_BASE_URL: "http://modelservice.jdcloud.com/v1/responses"
+  LLM_JUDGE_MODEL_NAME: "Gemini 3-Pro-Preview"
+  API_KEY: "pk-83226507-a7d2-4765-ba80-c2651c90dafa"
+  LLM_JUDGE_API_TYPE: "gemini3"           # API 类型: openai, gemini3, local
 
+  # Debug mode for LLM/VLM Judge (set to "1" to enable)
+  LLM_JUDGE_DEBUG: "1"
+  LLM_JUDGE_DEBUG_DIR: "/pfs/ligen/code/CodeVision/tmp/llm_judge_debug"
+  VLM_EVAL_DEBUG: "1"
+  VLM_EVAL_DEBUG_DIR: "/pfs/ligen/code/CodeVision/tmp/vlm_eval_debug"
+  TOOL_JUDGE_DEBUG: "1"
+  TOOL_JUDGE_DEBUG_DIR: "/pfs/ligen/code/CodeVision/tmp/tool_judge_debug"

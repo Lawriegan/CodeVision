@@ -119,7 +119,9 @@ ENV/
 
 # data
 *.parquet
-
+*.zip
+*bench_4k.tsv
+*bench_8k.tsv
 
 # local logs
 logs
@@ -129,3 +131,4 @@ outputs
 eval_res/
 mydataset/
 evaluation/
+tmp/

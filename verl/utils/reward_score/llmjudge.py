@@ -17,15 +17,40 @@ import json
 import random
 import requests
 import logging
+import base64
+import mimetypes
+import uuid
 from pathlib import Path
+from datetime import datetime
 from textwrap import dedent
 from typing import Tuple, Optional, Dict, Any, List, Union
 from openai import OpenAI, DefaultHttpxClient
 import time
 import re
+from enum import Enum
 
 # Configure logging
 logger = logging.getLogger(__name__)
+
+
+class APIType(str, Enum):
+    """Supported API types for LLM Judge."""
+    OPENAI = "openai"      # OpenAI-compatible API (includes GPT-4, GPT-5, local vLLM, SGLang, etc.)
+    GEMINI3 = "gemini3"    # Google Gemini 3 API
+    LOCAL = "local"        # Can use same config as OPENAI, but treated as alias for clarity
+    
+    @classmethod
+    def from_string(cls, value: str) -> 'APIType':
+        """Convert string to APIType, with fallback to OPENAI."""
+        value = value.lower().strip()
+        mapping = {
+            'openai': cls.OPENAI,
+            'oai': cls.OPENAI,          # oai is alias for openai
+            'gemini3': cls.GEMINI3,
+            'gemini': cls.GEMINI3,
+            'local': cls.LOCAL,
+        }
+        return mapping.get(value, cls.OPENAI)
 
 
 class LLMJudgeClient:
@@ -109,36 +134,65 @@ class LLMJudgeClient:
         'code': ['code', 'programming', 'coding', 'algorithm', 'implementation'],
         'general': ['general', 'default', 'standard', 'qa', 'question_answering']
     }
-    
-    def __init__(self, base_url: str, model_name: Optional[str] = None, 
-                 temperature: float = 0.0, api_key: str = "EMPTY", 
+
+    def __init__(self, base_url: str = None, model_name: Optional[str] = None, 
+                 temperature: float = 0.0, api_key: str = None, 
                  timeout: int = 100, max_retries: int = 3,
                  config_dir: Optional[str] = None,
-                 use_external_prompts: bool = True):
+                 use_external_prompts: bool = True,
+                 api_type: Union[str, APIType, None] = None,
+                 debug: bool = None,
+                 debug_dir: str = None):
         """
         Initialize the LLM Judge Client.
         
         Args:
-            base_url: The base URL for the LLM API
-            model_name: Optional model name to use
+            base_url: The base URL for the LLM API. Falls back to LLM_JUDGE_BASE_URL env var.
+            model_name: Model name. Falls back to LLM_JUDGE_MODEL_NAME env var.
             temperature: Temperature for LLM generation (default 0.0 for deterministic)
-            api_key: API key (default "EMPTY" for local models)
+            api_key: API key. Falls back to API_KEY env var.
             timeout: Request timeout in seconds
             max_retries: Maximum number of retry attempts
             config_dir: Directory containing prompt configurations
             use_external_prompts: Whether to load prompts from external files
+            api_type: API type - "openai", "oai", "gemini3", or "local". Falls back to LLM_JUDGE_API_TYPE env var.
+            debug: Enable debug mode to log requests/responses. Defaults to LLM_JUDGE_DEBUG env var.
+            debug_dir: Directory to save debug logs. Defaults to LLM_JUDGE_DEBUG_DIR or /tmp/llm_judge_debug.
         """
-        self.base_url = base_url
+        # Parse API type from parameter or environment variable
+        api_type_str = api_type or os.environ.get("LLM_JUDGE_API_TYPE", "openai")
+        if isinstance(api_type_str, str):
+            self.api_type = APIType.from_string(api_type_str)
+        else:
+            self.api_type = api_type_str
+        
+        # Handle LOCAL as alias for OPENAI
+        if self.api_type == APIType.LOCAL:
+            self.api_type = APIType.OPENAI
+        
+        # Read configuration from environment variables (set in runtime_env.yaml)
+        self.base_url = base_url or os.environ.get("LLM_JUDGE_BASE_URL", "")
+        self.model_name = model_name or os.environ.get("LLM_JUDGE_MODEL_NAME", "")
+        self.api_key = api_key or os.environ.get("API_KEY", "")
+        
         self.temperature = temperature
         self.max_retries = max_retries
+        self.timeout = timeout
         self.client = None
         self.prompts = self.DEFAULT_PROMPTS.copy()
         
-        if not base_url:
+        # Debug mode configuration
+        self.debug = debug if debug is not None else os.environ.get("LLM_JUDGE_DEBUG", "").lower() in ("1", "true", "yes")
+        self.debug_dir = debug_dir or os.environ.get("LLM_JUDGE_DEBUG_DIR", "/tmp/llm_judge_debug")
+        if self.debug:
+            os.makedirs(self.debug_dir, exist_ok=True)
+            logger.info(f"LLMJudge debug mode enabled. Logs saved to: {self.debug_dir}")
+        
+        if not self.base_url:
             logger.warning("No base_url provided. LLMJudgeClient will not be functional.")
             return
             
-        self._initialize_client(api_key, model_name, timeout)
+        self._initialize_client(self.api_key, self.model_name, timeout)
         
         if use_external_prompts and config_dir:
             self._load_external_prompts(config_dir)
@@ -220,10 +274,158 @@ class LLMJudgeClient:
         
         return prompt
 
-    def _make_request_with_retry(self, messages: List[Dict], max_tokens: int = 10) -> str:
+    def _log_debug(self, request_data: Dict, response_data: Any = None, error: Optional[str] = None):
+        """
+        Log request/response to a file for debugging.
+        
+        Uses unique filenames (timestamp + UUID) to avoid multi-process write conflicts.
+        
+        Args:
+            request_data: The request payload sent to the API.
+            response_data: The response received (if any).
+            error: Error message if the request failed.
+        """
+        if not self.debug:
+            return
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        unique_id = str(uuid.uuid4())[:8]
+        filename = f"llmjudge_{timestamp}_{unique_id}.json"
+        filepath = os.path.join(self.debug_dir, filename)
+        
+        log_entry = {
+            "timestamp": datetime.now().isoformat(),
+            "api_type": str(self.api_type.value),
+            "model": self.model_name,
+            "base_url": self.base_url,
+            "request": request_data,
+            "response": response_data,
+            "error": error,
+            "success": error is None,
+        }
+        
+        try:
+            with open(filepath, "w", encoding="utf-8") as f:
+                json.dump(log_entry, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.warning(f"Failed to write debug log to {filepath}: {e}")
+
+    def _build_gemini3_contents(self, messages: List[Dict]) -> List[Dict]:
+        """Convert OpenAI-style messages to Gemini 3 format."""
+        contents = []
+        
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            
+            # Gemini uses "user" and "model" roles
+            gemini_role = "model" if role == "assistant" else "user"
+            
+            parts = []
+            if isinstance(content, str):
+                parts.append({"text": content})
+            elif isinstance(content, list):
+                for item in content:
+                    if item.get("type") == "text":
+                        parts.append({"text": item.get("text", "")})
+                    elif item.get("type") == "image_url":
+                        # Convert image URL to inline_data format
+                        url = item.get("image_url", {}).get("url", "")
+                        if url.startswith("data:"):
+                            # Parse data URL
+                            mime_match = re.match(r'data:([^;]+);base64,(.+)', url)
+                            if mime_match:
+                                parts.append({
+                                    "inline_data": {
+                                        "mime_type": mime_match.group(1),
+                                        "data": mime_match.group(2)
+                                    }
+                                })
+            
+            if parts:
+                contents.append({"role": gemini_role, "parts": parts})
+        
+        return contents
+
+    def _make_gemini3_request(self, messages: List[Dict], max_tokens: int = 1024) -> str:
+        """Make a request to Gemini 3 API."""
+        contents = self._build_gemini3_contents(messages)
+        
+        payload = {
+            "model": self.model_name,
+            "stream": False,
+            "contents": contents,
+            "generationConfig": {
+                "maxOutputTokens": max_tokens,
+                "temperature": self.temperature,
+            }
+        }
+        
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}"
+        }
+        
+        # Prepare debug request data (exclude auth header for security)
+        request_data = {
+            "url": self.base_url,
+            "payload": payload,
+            "max_tokens": max_tokens,
+        }
+        
+        for attempt in range(self.max_retries):
+            try:
+                response = requests.post(
+                    self.base_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.timeout
+                )
+                response.raise_for_status()
+                
+                resp_json = response.json()
+                
+                # Extract response text from Gemini 3 format
+                if "candidates" in resp_json and len(resp_json["candidates"]) > 0:
+                    candidate = resp_json["candidates"][0]
+                    if "content" in candidate and "parts" in candidate["content"]:
+                        parts = candidate["content"]["parts"]
+                        if len(parts) > 0 and "text" in parts[0]:
+                            result = parts[0]["text"].strip()
+                            # Log successful request
+                            self._log_debug(request_data, {"raw_response": resp_json, "extracted_text": result})
+                            return result
+                
+                error_msg = f"Unexpected Gemini 3 response format: {resp_json}"
+                self._log_debug(request_data, resp_json, error=error_msg)
+                raise ValueError(error_msg)
+                
+            except Exception as e:
+                logger.warning(f"Gemini3 request attempt {attempt + 1}/{self.max_retries} failed: {e}")
+                # Log failed attempt
+                self._log_debug(request_data, None, error=f"Attempt {attempt + 1}: {str(e)}")
+                if attempt == self.max_retries - 1:
+                    raise
+                time.sleep((2 ** attempt) + random.uniform(0, 1))
+        
+        return ""
+
+    def _make_request_with_retry(self, messages: List[Dict], max_tokens: int = 1024) -> str:
         """Make a request with retry logic and exponential backoff."""
+        # Use Gemini 3 API if api_type is GEMINI3
+        if self.api_type == APIType.GEMINI3:
+            return self._make_gemini3_request(messages, max_tokens)
+        
         if not self.client:
             raise RuntimeError("Client not initialized")
+        
+        # Prepare debug request data
+        request_data = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": self.temperature,
+            "model": self.model_name,
+        }
         
         for attempt in range(self.max_retries):
             try:
@@ -233,10 +435,19 @@ class LLMJudgeClient:
                     max_tokens=max_tokens,
                     temperature=self.temperature
                 )
-                return response.choices[0].message.content.strip()
+                result = response.choices[0].message.content.strip()
+                # Log successful request
+                self._log_debug(request_data, {
+                    "content": result,
+                    "finish_reason": response.choices[0].finish_reason if response.choices else None,
+                    "usage": response.usage.model_dump() if hasattr(response, 'usage') and response.usage else None,
+                })
+                return result
                 
             except Exception as e:
                 logger.warning(f"Request attempt {attempt + 1}/{self.max_retries} failed: {e}")
+                # Log failed attempt
+                self._log_debug(request_data, None, error=f"Attempt {attempt + 1}: {str(e)}")
                 if attempt == self.max_retries - 1:
                     raise
                 # Exponential backoff with jitter
@@ -336,7 +547,6 @@ class LLMJudgeClient:
             # Make request
             response = self._make_request_with_retry(
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=10
             )
             
             # Parse response
@@ -372,3 +582,114 @@ class LLMJudgeClient:
     def verify_code(self, answer: str, ground_truth: str, question: str) -> Tuple[float, str]:
         """Legacy code verification method."""
         return self.verify(answer, ground_truth, question, "code")
+
+
+# ============================================================================
+# Test Entry Point
+# ============================================================================
+
+if __name__ == "__main__":
+    """
+    Simple test to verify API connectivity for different backends.
+    
+    Usage:
+        python -m verl.utils.reward_score.llmjudge
+        
+    Or with custom API type:
+        API_TYPE=oai python -m verl.utils.reward_score.llmjudge
+        API_TYPE=gemini3 python -m verl.utils.reward_score.llmjudge
+    """
+    import argparse
+    
+    # Setup logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
+    
+    parser = argparse.ArgumentParser(description="Test LLMJudge API connectivity")
+    parser.add_argument(
+        "--api-type", 
+        type=str, 
+        default=os.environ.get("API_TYPE", "oai"),
+        choices=["openai", "oai", "gemini3", "local"],
+        help="API type to test"
+    )
+    parser.add_argument("--base-url", type=str, default=None, help="Override base URL")
+    parser.add_argument("--model", type=str, default=None, help="Override model name")
+    parser.add_argument("--api-key", type=str, default=None, help="Override API key")
+    args = parser.parse_args()
+    
+    print("=" * 60)
+    print(f"Testing LLMJudge with API type: {args.api_type}")
+    print("=" * 60)
+    
+    # Test data
+    test_cases = [
+        {
+            "question": "What is 2 + 2?",
+            "answer": "4",
+            "ground_truth": "4",
+            "expected": 1.0,
+        },
+        {
+            "question": "What is the capital of France?",
+            "answer": "Paris",
+            "ground_truth": "Paris",
+            "expected": 1.0,
+        },
+        {
+            "question": "What is 2 + 2?",
+            "answer": "5",
+            "ground_truth": "4",
+            "expected": 0.0,
+        },
+    ]
+    
+    try:
+        # Initialize client
+        client = LLMJudgeClient(
+            base_url=args.base_url,
+            model_name=args.model,
+            api_key=args.api_key,
+            api_type=args.api_type,
+        )
+        
+        print(f"\nClient initialized successfully!")
+        print(f"  - API Type: {client.api_type}")
+        print(f"  - Base URL: {client.base_url}")
+        print(f"  - Model: {client.model_name}")
+        print()
+        
+        # Run tests
+        passed = 0
+        for i, tc in enumerate(test_cases, 1):
+            print(f"Test {i}: {tc['question']}")
+            print(f"  Answer: {tc['answer']}")
+            print(f"  Ground Truth: {tc['ground_truth']}")
+            
+            score, error = client.verify(
+                answer=tc["answer"],
+                ground_truth=tc["ground_truth"],
+                question=tc["question"],
+            )
+            
+            status = "PASS" if score == tc["expected"] else "FAIL"
+            if error:
+                status = f"ERROR: {error}"
+            else:
+                if score == tc["expected"]:
+                    passed += 1
+                    
+            print(f"  Score: {score} (expected: {tc['expected']}) - {status}")
+            print()
+        
+        print("=" * 60)
+        print(f"Results: {passed}/{len(test_cases)} tests passed")
+        print("=" * 60)
+        
+    except Exception as e:
+        print(f"\nERROR: Failed to initialize or run tests")
+        print(f"  Exception: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()

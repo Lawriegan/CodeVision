@@ -289,17 +289,21 @@ class CustomRLHFDataset(RLHFDataset):
         
         return tools_kwargs
 
-    def _process_image_original(self, image: dict) -> Image.Image:
+    def _process_image_original(self, image: dict | str) -> Image.Image:
         """
         Process image without resizing constraints for cropping purposes.
         
         Args:
-            image: Image dictionary containing image data
+            image: Image dictionary or string path containing image data
             
         Returns:
             PIL Image without resizing constraints
         """
         from verl.utils.dataset.vision_utils import process_image
+        
+        # Handle string type image (path or URL)
+        if isinstance(image, str):
+            return process_image(image)
         
         # Create a copy of the image dict to avoid modifying the original
         image_copy = image.copy()

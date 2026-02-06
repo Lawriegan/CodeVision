@@ -3,29 +3,36 @@
 # ------------------------------------------------------------
 PROJECT_DIR="$(pwd)"
 PROJECT_NAME="CodeVision"
-EXP_NAME="qwen3vl8b"
-SAVE_DIR="./saves/${PROJECT_NAME}/${EXP_NAME}"
+# EXP_NAME="ckpt62_7_codevision_eval"
+EXP_NAME="qwen3vl8b_instruct_codevision_eval"
+SAVE_DIR="/pfs/ligen/code/CodeVision/saves/${EXP_NAME}"
 RUNTIME_ENV="verl/trainer/runtime_env.yaml"
+export HF_HUB_OFFLINE=1
+export WANDB_API_KEY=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
 
 # ------------------------------------------------------------
 #  Ray & Cluster Settings
 # ------------------------------------------------------------
-export RAY_ADDRESS="RAY_ADDRESS_HERE"
-export LLM_JUDGE_BASE_URL="YOUR_LLM_JUDGE_BASE_URL"
-NNODES=2
+export RAY_ADDRESS=${RAY_ADDRESS:-"http://127.0.0.1:8265"} 
+NNODES=1
 NGPUS_PER_NODE=8
 
 # ------------------------------------------------------------
 #  Model & Data Paths
 # ------------------------------------------------------------
 # The model you want to evaluate
-MODEL_PATH="Qwen/Qwen3-VL-8B-Thinking"
+# MODEL_PATH="/pfs/zhangjinghao/running/qwen3vl-8b-full/stage2-sft/sft-instruct-32768-M78-conslr9e5-S88Mcap-neatpacking/checkpoint-18326"
+MODEL_PATH="/pfs/ligen/models/Qwen/Qwen3-VL-8B-Instruct"
 
 # https://huggingface.co/datasets/kkwok/CodeVision-RL
-# train_files="['train_group_1.parquet','train_group_2.parquet','train_group_3.parquet','train_group_4.parquet']"
+train_files="['/pfs/ligen/code/CodeVision/data/CodeVision-RL/train_group_1.parquet']"
 
 # Put all your benchmark here for evaluation
-test_files="['mvtoolbench.parquet']"
+MVTOOLBENCH_DATA="/pfs/ligen/code/CodeVision/data/MVToolBench/mvtoolbench.parquet"
+VSTAR_BENCH_VAL_DATA="/pfs/ligen/code/CodeVision/data/Mini-o3/vstar_bench.parquet"
+VISUALPROBE_EASY_VAL_DATA="/pfs/ligen/code/CodeVision/data/Mini-o3/visual_probe_easy.parquet"
+VISUALPROBE_MEDIUM_VAL_DATA="/pfs/ligen/code/CodeVision/data/Mini-o3/visual_probe_medium.parquet"
+VISUALPROBE_HARD_VAL_DATA="/pfs/ligen/code/CodeVision/data/Mini-o3/visual_probe_hard.parquet"
 
 # ------------------------------------------------------------
 #  Core Algorithm Hyper-parameters
@@ -97,10 +104,8 @@ log_train_freq=20
 
 # Only test mode, training will not start
 ONLY_TEST=True
-VAL_METRICS_OUTPUT="./saves/CodeVision/qwen3vl8b/metrics.json"
-val_bsz=256
-
-
+VAL_METRICS_OUTPUT="/pfs/ligen/code/CodeVision/saves/${EXP_NAME}/metrics.json"
+val_bsz=8
 
 ray job submit --no-wait \
     --working-dir $(pwd) \
@@ -119,7 +124,7 @@ ray job submit --no-wait \
     data.truncation="error" \
     data.return_raw_chat=True \
     data.train_files=${train_files} \
-    data.val_files=${test_files}  \
+    data.val_files=[${MVTOOLBENCH_DATA},${VSTAR_BENCH_VAL_DATA},${VISUALPROBE_EASY_VAL_DATA},${VISUALPROBE_MEDIUM_VAL_DATA},${VISUALPROBE_HARD_VAL_DATA}] \
     data.return_multi_modal_inputs=False \
     +data.replace_system_prompt=True \
     +data.new_sp_path=${new_sp_path} \

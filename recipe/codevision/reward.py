@@ -25,7 +25,8 @@ from verl.utils.reward_score.llmjudge import LLMJudgeClient
 LLM_JUDGE_CLIENT = LLMJudgeClient(
     base_url=os.getenv("LLM_JUDGE_BASE_URL", ""),
     model_name=os.getenv("LLM_JUDGE_MODEL_NAME", None),
-    temperature=0.0,
+    temperature=1.0,
+    api_type=os.getenv("LLM_JUDGE_API_TYPE", "gemini3")
 )
 
 

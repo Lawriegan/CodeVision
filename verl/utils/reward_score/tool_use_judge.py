@@ -16,7 +16,13 @@ import logging
 import os
 import re
 import ast
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+import time
+import random
+import requests
+from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     from openai import OpenAI, DefaultHttpxClient
@@ -26,6 +32,30 @@ except Exception:  # pragma: no cover - optional dependency at runtime
 
 
 logger = logging.getLogger(__name__)
+
+
+# ============================================================================
+# API Type Enum (shared with llmjudge.py and visual_probe.py)
+# ============================================================================
+
+class APIType(str, Enum):
+    """Supported API types for Tool Use Judge."""
+    OPENAI = "openai"      # OpenAI-compatible API (includes GPT-4, GPT-5, local vLLM, SGLang, etc.)
+    GEMINI3 = "gemini3"    # Google Gemini 3 API
+    LOCAL = "local"        # Alias for openai
+    
+    @classmethod
+    def from_string(cls, value: str) -> 'APIType':
+        """Convert string to APIType, with fallback to OPENAI."""
+        value = value.lower().strip()
+        mapping = {
+            'openai': cls.OPENAI,
+            'oai': cls.OPENAI,          # oai is alias for openai
+            'gemini3': cls.GEMINI3,
+            'gemini': cls.GEMINI3,
+            'local': cls.LOCAL,
+        }
+        return mapping.get(value, cls.OPENAI)
 
 
 TRANSFORM_KEYS = {
@@ -570,8 +600,12 @@ class ToolUseJudgeClient:
 
     It extracts a normalized set of transforms and any crop bounding boxes found.
     Transforms include: crop, rotate_90/180/270, flip_horizontal/vertical.
+    
+    Supports multiple API backends:
+    - OpenAI-compatible API (vLLM, SGLang, GPT-4/5 via proxy)
+    - Google Gemini 3 API (native format)
     """
-
+    
     def __init__(
         self,
         base_url: Optional[str] = None,
@@ -579,39 +613,70 @@ class ToolUseJudgeClient:
         temperature: float = 0.0,
         timeout: int = 30,
         max_retries: int = 2,
+        api_type: Union[str, APIType, None] = None,
+        api_key: Optional[str] = None,
+        debug: bool = None,
+        debug_dir: str = None,
     ) -> None:
-        self.base_url = (
-            os.getenv("TOOL_JUDGE_BASE_URL")
-            or base_url
-            or os.getenv("LLM_JUDGE_BASE_URL", "")
-        )
-        self.model_name = (
-            os.getenv("TOOL_JUDGE_MODEL_NAME")
-            or model_name
-            or os.getenv("LLM_JUDGE_MODEL_NAME", None)
-        )
+        """
+        Initialize the Tool Use Judge Client.
+        
+        Args:
+            base_url: API endpoint URL. Falls back to LLM_JUDGE_BASE_URL env var.
+            model_name: Model name. Falls back to LLM_JUDGE_MODEL_NAME env var.
+            temperature: Temperature for generation.
+            timeout: Request timeout in seconds.
+            max_retries: Maximum retry attempts.
+            api_type: API type - "openai", "oai", "gemini3", or "local". Falls back to LLM_JUDGE_API_TYPE env var.
+            api_key: API key. Falls back to API_KEY env var.
+            debug: Enable debug mode. Defaults to TOOL_JUDGE_DEBUG env var.
+            debug_dir: Debug log directory. Defaults to TOOL_JUDGE_DEBUG_DIR or /tmp/tool_judge_debug.
+        """
+        # Parse API type from parameter or environment variable
+        api_type_str = api_type or os.environ.get("LLM_JUDGE_API_TYPE", "openai")
+        if isinstance(api_type_str, str):
+            self.api_type = APIType.from_string(api_type_str)
+        else:
+            self.api_type = api_type_str
+        
+        # Handle LOCAL as alias for OPENAI
+        if self.api_type == APIType.LOCAL:
+            self.api_type = APIType.OPENAI
+        
+        # Read configuration from environment variables (set in runtime_env.yaml)
+        self.base_url = base_url or os.environ.get("LLM_JUDGE_BASE_URL", "")
+        self.model_name = model_name or os.environ.get("LLM_JUDGE_MODEL_NAME", "")
+        self.api_key = api_key or os.environ.get("API_KEY", "")
+        
         self.temperature = temperature
         self.max_retries = max_retries
+        self.timeout = timeout
         self.client = None
-        if self.base_url and OpenAI is not None:
+        
+        # Debug mode configuration
+        self.debug = debug if debug is not None else os.environ.get("TOOL_JUDGE_DEBUG", "").lower() in ("1", "true", "yes")
+        self.debug_dir = debug_dir or os.environ.get("TOOL_JUDGE_DEBUG_DIR", "/tmp/tool_judge_debug")
+        if self.debug:
+            os.makedirs(self.debug_dir, exist_ok=True)
+            logger.info(f"ToolUseJudge debug mode enabled. Logs saved to: {self.debug_dir}")
+        
+        # Initialize OpenAI client for non-Gemini APIs
+        if self.base_url and self.api_type != APIType.GEMINI3 and OpenAI is not None:
             try:
                 self.client = OpenAI(
                     base_url=self.base_url,
                     http_client=DefaultHttpxClient(trust_env=False, timeout=timeout),
-                    api_key=os.getenv("OPENAI_API_KEY", "EMPTY"),
+                    api_key=self.api_key,
                 )
                 if self.model_name is None:
-                    # Attempt to auto-detect a model
                     self.model_name = self._get_model_name()
-                print(f"[INFO]: ToolUseJudgeClient initialized with model: {self.model_name}")
+                logger.info(f"ToolUseJudgeClient initialized: {self.base_url}, model={self.model_name}")
             except Exception as e:
                 logger.warning("Failed to init ToolUseJudgeClient: %s", e)
                 self.client = None
 
     def _get_model_name(self) -> Optional[str]:
         try:
-            import requests
-
             sess = requests.Session()
             sess.trust_env = False
             resp = sess.get(f"{self.base_url}/models", timeout=15)
@@ -622,6 +687,164 @@ class ToolUseJudgeClient:
         except Exception as e:
             logger.debug("ToolUseJudgeClient model discovery failed: %s", e)
         return None
+
+    def _log_debug(self, request_data: Dict, response_data: Any = None, error: Optional[str] = None):
+        """
+        Log request/response to a file for debugging.
+        
+        Uses unique filenames (timestamp + UUID) to avoid multi-process write conflicts.
+        File naming matches llmjudge.py pattern for easy correlation.
+        
+        Args:
+            request_data: The request payload sent to the API.
+            response_data: The response received (if any).
+            error: Error message if the request failed.
+        """
+        if not self.debug:
+            return
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        unique_id = str(uuid.uuid4())[:8]
+        filename = f"tool_judge_{timestamp}_{unique_id}.json"
+        filepath = os.path.join(self.debug_dir, filename)
+        
+        log_entry = {
+            "timestamp": datetime.now().isoformat(),
+            "api_type": str(self.api_type.value),
+            "model": self.model_name,
+            "base_url": self.base_url,
+            "request": request_data,
+            "response": response_data,
+            "error": error,
+            "success": error is None,
+        }
+        
+        try:
+            with open(filepath, "w", encoding="utf-8") as f:
+                json.dump(log_entry, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.warning(f"Failed to write debug log to {filepath}: {e}")
+
+    def _build_gemini3_contents(self, messages: List[Dict]) -> List[Dict]:
+        """Convert OpenAI-style messages to Gemini 3 format."""
+        contents = []
+        
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            
+            # Gemini uses "user" and "model" roles
+            gemini_role = "model" if role == "assistant" else "user"
+            
+            parts = []
+            if isinstance(content, str):
+                parts.append({"text": content})
+            elif isinstance(content, list):
+                for item in content:
+                    if item.get("type") == "text":
+                        parts.append({"text": item.get("text", "")})
+            
+            if parts:
+                contents.append({"role": gemini_role, "parts": parts})
+        
+        return contents
+
+    def _make_gemini3_request(self, messages: List[Dict], max_tokens: int = 1024) -> str:
+        """Make a request to Gemini 3 API."""
+        contents = self._build_gemini3_contents(messages)
+        
+        payload = {
+            "model": self.model_name,
+            "stream": False,
+            "contents": contents,
+            "generationConfig": {
+                "maxOutputTokens": max_tokens,
+                "temperature": self.temperature,
+            }
+        }
+        
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}"
+        }
+        
+        request_data = {
+            "url": self.base_url,
+            "payload": payload,
+            "max_tokens": max_tokens,
+        }
+        
+        for attempt in range(self.max_retries):
+            try:
+                response = requests.post(
+                    self.base_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.timeout
+                )
+                response.raise_for_status()
+                
+                resp_json = response.json()
+                
+                # Extract response text from Gemini 3 format
+                if "candidates" in resp_json and len(resp_json["candidates"]) > 0:
+                    candidate = resp_json["candidates"][0]
+                    if "content" in candidate and "parts" in candidate["content"]:
+                        parts = candidate["content"]["parts"]
+                        if len(parts) > 0 and "text" in parts[0]:
+                            result = parts[0]["text"].strip()
+                            self._log_debug(request_data, {"raw_response": resp_json, "extracted_text": result})
+                            return result
+                
+                error_msg = f"Unexpected Gemini 3 response format: {resp_json}"
+                self._log_debug(request_data, resp_json, error=error_msg)
+                raise ValueError(error_msg)
+                
+            except Exception as e:
+                logger.warning(f"Gemini3 request attempt {attempt + 1}/{self.max_retries} failed: {e}")
+                self._log_debug(request_data, None, error=f"Attempt {attempt + 1}: {str(e)}")
+                if attempt == self.max_retries - 1:
+                    raise
+                time.sleep((2 ** attempt) + random.uniform(0, 1))
+        
+        return ""
+
+    def _make_openai_request(self, messages: List[Dict], max_tokens: int = 1024) -> str:
+        """Make a request to OpenAI-compatible API."""
+        if not self.client:
+            raise RuntimeError("OpenAI client not initialized")
+        
+        request_data = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": self.temperature,
+            "model": self.model_name,
+        }
+        
+        for attempt in range(self.max_retries):
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model_name,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=self.temperature
+                )
+                result = response.choices[0].message.content.strip()
+                self._log_debug(request_data, {
+                    "content": result,
+                    "finish_reason": response.choices[0].finish_reason if response.choices else None,
+                    "usage": response.usage.model_dump() if hasattr(response, 'usage') and response.usage else None,
+                })
+                return result
+                
+            except Exception as e:
+                logger.warning(f"OpenAI request attempt {attempt + 1}/{self.max_retries} failed: {e}")
+                self._log_debug(request_data, None, error=f"Attempt {attempt + 1}: {str(e)}")
+                if attempt == self.max_retries - 1:
+                    raise
+                time.sleep((2 ** attempt) + random.uniform(0, 1))
+        
+        return ""
 
     @staticmethod
     def heuristic_parse(code: str, description: str = "") -> Tuple[List[str], List[List[float]]]:
@@ -662,15 +885,15 @@ class ToolUseJudgeClient:
             description = str(description)
         transforms, crop_boxes = self.heuristic_parse(code, description)
 
-        if self.client is None:
-            # print("[DEBUG]: No LLM client found, using heuristic only")
+        # Check if LLM is available (either OpenAI client or Gemini3 API)
+        llm_available = self.client is not None or (self.api_type == APIType.GEMINI3 and self.base_url)
+        
+        if not llm_available:
             return {"transforms": transforms, "crop_boxes": crop_boxes}
 
         # If we already detected things, we can skip LLM to save cost
         if transforms:
             return {"transforms": transforms, "crop_boxes": crop_boxes}
-        
-        # print("[DEBUG]: Using LLM to analyze tool use")
 
         system_prompt = (
             "You are a precise code analyzer. Given Python code that operates on a PIL image, "
@@ -686,19 +909,19 @@ class ToolUseJudgeClient:
             "Code:\n" + code + "\n\n" +
             ("Description:\n" + description if description else "")
         )
+        
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
 
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=self.temperature,
-                max_tokens=200,
-            )
-            content = resp.choices[0].message.content.strip()
-            # print("[DEBUG]: LLM response: ", content)
+            # Use appropriate API based on api_type
+            if self.api_type == APIType.GEMINI3:
+                content = self._make_gemini3_request(messages, max_tokens=1024)
+            else:
+                content = self._make_openai_request(messages, max_tokens=1024)
+            
             data = json.loads(content)
             t_list = [t for t in data.get("transforms", [])]
             c_list = data.get("crop_boxes", []) or []

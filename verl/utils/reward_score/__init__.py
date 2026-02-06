@@ -102,6 +102,20 @@ def default_compute_score(
 
         res = search_r1_like_qa_em.compute_score(solution_str, ground_truth)
 
+    # Visual Probe and similar VQA evaluation datasets
+    # Supports: visual_probe_easy, visual_probe_hard, mini_o3, vstar_bench, and general VQA tasks
+    elif data_source in [
+        "visual_probe_easy",
+        "visual_probe_medium",
+        "visual_probe_hard",
+        "visual_probe",
+        "vstar_bench",
+        "mini_o3",
+    ] or data_source.startswith("visual_probe") or data_source.startswith("mini_o3") or data_source.startswith("vstar"):
+        from . import visual_probe
+
+        res = visual_probe.compute_score_simple(solution_str, ground_truth, extra_info)
+
     else:
         raise NotImplementedError(f"Reward function is not implemented for {data_source=}")
 
